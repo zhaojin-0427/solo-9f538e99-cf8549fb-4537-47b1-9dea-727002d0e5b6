@@ -1,0 +1,2 @@
+# 运行时 SQLite 数据库 fit.db 由应用/容器在本目录自动创建。
+# Docker Compose 将 ./data 挂载到容器内 /data。

@@ -1,0 +1,471 @@
+{% extends "base.html" %}
+{% block title %}试配页 · 拉线转接器试配台{% endblock %}
+
+{% block content %}
+{% if empty %}
+  <section class="card narrow">
+    <h1>还没有车辆档案</h1>
+    <p class="muted">创建第一辆车后，录入齿片位置、各挡累计拉线量与转接器倍率即可开始试配。首次启动会自动写入样车数据。</p>
+    <form method="post" action="{{ url_for('main.create_bike') }}" class="inline-form">
+      <input type="text" name="name" placeholder="车辆名称，例如：老车 S-07（换 7 速手柄）" required>
+      <button class="btn btn-primary" type="submit">新建车辆</button>
+    </form>
+  </section>
+{% else %}
+{# ===================== 车辆切换 / 新建 ===================== #}
+<section class="toolbar card">
+  <form method="get" action="{{ url_for('main.index') }}" class="bike-switch">
+    <label for="bike_id">当前车辆</label>
+    <select id="bike_id" name="bike_id" onchange="this.form.submit()">
+      {% for b in bikes %}
+        <option value="{{ b.id }}" {{ 'selected' if ctx.bike.id == b.id }}>{{ b.name }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button class="btn btn-ghost" type="submit">切换</button></noscript>
+  </form>
+  <form method="post" action="{{ url_for('main.create_bike') }}" class="inline-form new-bike">
+    <input type="text" name="name" placeholder="新建车辆名称" aria-label="新建车辆名称">
+    <button class="btn btn-ghost" type="submit">＋ 新建车辆</button>
+  </form>
+</section>
+
+{# ===================== 交车状态横幅 ===================== #}
+{% set d = ctx.delivery %}
+<section id="delivery-banner" class="delivery-banner {{ 'is-confirmed' if d and d.status == 'confirmed' else ('is-paused' if d and d.status == 'paused' else 'is-none') }}">
+  <div class="delivery-main">
+    <div class="delivery-title">
+      {% if d and d.status == 'confirmed' %}
+        <span class="status-dot dot-green"></span> 交车状态：<strong>可交车</strong>
+        <span class="badge badge-green">装车记录 #{{ d.id }} 已确认合格</span>
+      {% elif d and d.status == 'paused' %}
+        <span class="status-dot dot-red"></span> 交车状态：<strong>已暂停交车</strong>
+        <span class="badge badge-red">装车记录 #{{ d.id }} 失准</span>
+      {% else %}
+        <span class="status-dot dot-gray"></span> 交车状态：<strong>尚未确认装车配置</strong>
+      {% endif %}
+    </div>
+    {% if d %}
+      <div class="delivery-meta">
+        {{ d.adapter_name }} · 确认旋钮横移 <strong>{{ d.knob_x_mm|mm }} mm</strong> · 确认时间 {{ d.created_at }}
+        {% if d.status == 'paused' and d.pause_reason %}<div class="pause-reason">暂停原因（最新读数复核）：{{ d.pause_reason }}</div>{% endif %}
+      </div>
+    {% endif %}
+  </div>
+  <form method="post" action="{{ url_for('main.recheck', bike_id=ctx.bike.id) }}" class="recheck-form">
+    <button class="btn btn-outline" type="submit">按最新读数复核</button>
+    <a class="btn btn-ghost" href="{{ url_for('main.records', bike_id=ctx.bike.id) }}#delivery">查看记录</a>
+  </form>
+</section>
+
+{# ===================== 1. 录入参数 ===================== #}
+<section class="card" id="spec">
+  <div class="card-head">
+    <h1>① 录入试配数据</h1>
+    <p class="muted">所有位移均以 <strong>毫米（mm）</strong> 计。齿片位置是后拨应对准的飞轮片轴向坐标；累计拉线量相对第 1 挡零位。保存后立即按最新数据重算区间。</p>
+  </div>
+
+  {% if form_error %}
+    <div class="alert alert-error"><strong>输入有误，未保存：</strong>{{ form_error }}</div>
+  {% endif %}
+  {% if gear_warnings %}
+    <div class="alert alert-warn">{% for w in gear_warnings %}<div>⚠️ {{ w }}</div>{% endfor %}</div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('main.save_spec', bike_id=ctx.bike.id) }}" id="spec-form">
+    <div class="param-grid">
+      <label class="param-field">
+        <span>容许误差 ±(mm)</span>
+        <input type="number" step="0.01" min="0.01" name="tolerance_mm"
+               value="{{ draft.params.get('tolerance_mm') if draft else ctx.params.tolerance|mm }}">
+      </label>
+      <label class="param-field">
+        <span>旋钮调节范围 最小 (mm)</span>
+        <input type="number" step="0.01" name="knob_min_mm"
+               value="{{ draft.params.get('knob_min_mm') if draft else ctx.params.knob_min|mm }}">
+      </label>
+      <label class="param-field">
+        <span>旋钮调节范围 最大 (mm)</span>
+        <input type="number" step="0.01" name="knob_max_mm"
+               value="{{ draft.params.get('knob_max_mm') if draft else ctx.params.knob_max|mm }}">
+      </label>
+      <label class="param-field param-highlight">
+        <span>当前旋钮横移 / 调节前 (mm)</span>
+        <input type="number" step="0.01" name="current_knob_mm"
+               value="{{ draft.params.get('current_knob_mm') if draft else ctx.params.current_x|mm }}">
+        <small>师傅当前旋钮位置（零位=0），用于给出调节前后量</small>
+      </label>
+    </div>
+
+    <div class="two-col">
+      <div class="table-wrap">
+        <h2 class="section-title">齿片位置 与 各挡累计拉线量</h2>
+        <table class="data-table editor-table" id="gear-table">
+          <thead>
+            <tr><th class="col-idx">挡位</th><th>齿片位置 (mm)</th><th>累计拉线量 (mm)</th><th>当前转接器零位实测</th><th class="col-op"></th></tr>
+          </thead>
+          <tbody id="gear-rows">
+            {% if draft %}
+              {% for g in draft.gears %}
+              <tr class="gear-row">
+                <td class="gear-idx">{{ loop.index }}</td>
+                <td><input type="number" step="0.01" name="cog_pos" value="{{ g.cog_pos }}" aria-label="第{{ loop.index }}挡齿片位置"></td>
+                <td><input type="number" step="0.01" name="cable_pull" value="{{ g.cable_pull }}" aria-label="第{{ loop.index }}挡累计拉线量"></td>
+                <td class="cell-muted">保存后显示</td>
+                <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row" aria-label="删除第{{ loop.index }}挡">删除</button></td>
+              </tr>
+              {% endfor %}
+            {% else %}
+              {% set current_adapter = ctx.adapters | selectattr('is_current') | first %}
+              {% set cur_meas = ctx.meas_map.get(current_adapter.id, {}) if current_adapter else {} %}
+              {% for g in ctx.gears %}
+              <tr class="gear-row">
+                <td class="gear-idx">{{ loop.index }}</td>
+                <td><input type="number" step="0.01" name="cog_pos" value="{{ g.cog_pos|mm }}" aria-label="第{{ loop.index }}挡齿片位置"></td>
+                <td><input type="number" step="0.01" name="cable_pull" value="{{ g.pull|mm }}" aria-label="第{{ loop.index }}挡累计拉线量"></td>
+                <td class="meas-cell">
+                  {% set mv = cur_meas.get(g.index) %}
+                  {% if mv is not none %}<span class="badge badge-meas" title="该挡已用旋钮零位实测替换倍率估值">实测 {{ mv|mm }}</span>{% else %}<span class="cell-muted">倍率估算</span>{% endif %}
+                </td>
+                <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row" aria-label="删除第{{ loop.index }}挡">删除</button></td>
+              </tr>
+              {% else %}
+                {% for i in range(1, 8) %}
+                <tr class="gear-row">
+                  <td class="gear-idx">{{ i }}</td>
+                  <td><input type="number" step="0.01" name="cog_pos" placeholder="如 {{ (i-1)*5.2 }}" aria-label="第{{ i }}挡齿片位置"></td>
+                  <td><input type="number" step="0.01" name="cable_pull" placeholder="如 {{ (i-1)*2.6 }}" aria-label="第{{ i }}挡累计拉线量"></td>
+                  <td class="cell-muted">—</td>
+                  <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row">删除</button></td>
+                </tr>
+                {% endfor %}
+              {% endfor %}
+            {% endif %}
+          </tbody>
+        </table>
+        <div class="row-actions">
+          <button type="button" class="btn btn-outline btn-sm js-add-gear">＋ 增加一挡</button>
+          <span class="hint">挡位顺序即飞轮由基准片向外的顺序；删除/增加后请保持行序正确。</span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <h2 class="section-title">候选拉线转接器（位移倍率）</h2>
+        <table class="data-table editor-table" id="adapter-table">
+          <thead>
+            <tr><th>转接器名称</th><th>位移倍率（×）</th><th>状态</th><th class="col-op"></th></tr>
+          </thead>
+          <tbody id="adapter-rows">
+            {% if draft %}
+              {% for a in draft.adapters %}
+              <tr class="adapter-row">
+                <td><input type="hidden" name="adapter_id" value="{{ a.id }}"><input type="text" name="adapter_name" value="{{ a.name }}" placeholder="如 AD-200"></td>
+                <td><input type="number" step="0.01" min="0.01" name="adapter_ratio" value="{{ a.ratio }}" placeholder="如 2.00"></td>
+                <td class="cell-muted">{{ '已存档' if a.id else '新' }}</td>
+                <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row">删除</button></td>
+              </tr>
+              {% endfor %}
+            {% else %}
+              {% for a in ctx.adapters %}
+              <tr class="adapter-row">
+                <td><input type="hidden" name="adapter_id" value="{{ a.id }}"><input type="text" name="adapter_name" value="{{ a.name }}"></td>
+                <td><input type="number" step="0.01" min="0.01" name="adapter_ratio" value="{{ a.ratio|mm }}"></td>
+                <td>{% if a.is_current %}<span class="badge badge-current">当前在装</span>{% else %}<span class="badge badge-candidate">候选</span>{% endif %}</td>
+                <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row">删除</button></td>
+              </tr>
+              {% else %}
+                {% for i in range(1, 4) %}
+                <tr class="adapter-row">
+                  <td><input type="hidden" name="adapter_id" value=""><input type="text" name="adapter_name" placeholder="转接器名称"></td>
+                  <td><input type="number" step="0.01" min="0.01" name="adapter_ratio" placeholder="如 2.00"></td>
+                  <td class="cell-muted">新</td>
+                  <td><button type="button" class="btn-mini btn-danger-ghost js-remove-row">删除</button></td>
+                </tr>
+                {% endfor %}
+              {% endfor %}
+            {% endif %}
+          </tbody>
+        </table>
+        <div class="row-actions">
+          <button type="button" class="btn btn-outline btn-sm js-add-adapter">＋ 增加转接器</button>
+          <span class="hint">倍率含义：旋钮零位估算后拨位置 = 倍率 × 累计拉线量。</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-submit-bar">
+      <button class="btn btn-primary btn-lg" type="submit">保存并计算各转接器横移区间</button>
+      <a class="btn btn-ghost" href="{{ url_for('main.records', bike_id=ctx.bike.id) }}">查看 SQLite 记录</a>
+    </div>
+  </form>
+</section>
+
+{# ===================== 2. 调整建议（先展示结论） ===================== #}
+<section class="card advice-card {{ 'advice-ok' if ctx.plan.feasible else 'advice-bad' }}" id="advice">
+  <div class="card-head">
+    <h1>② 一套调整建议</h1>
+    <p class="muted">所有挡共用同一个旋钮横移量 x：第 i 挡估算位置 = 零位基线（倍率估算或该转接器实测）+ x。</p>
+  </div>
+
+  {% if ctx.plan.feasible %}
+    {% set p = ctx.plan %}
+    {% set ch = p.chosen %}
+    <div class="advice-verdict">
+      <div class="verdict-icon">{{ '🔧' if p.switch_adapter else '🎯' }}</div>
+      <div>
+        <div class="verdict-title">
+          {% if p.switch_adapter %}
+            建议 <strong>更换转接器</strong>：改用「{{ ch.adapter.name }}」（倍率 {{ ch.adapter.ratio|mm }}×）
+          {% else %}
+            <strong>不换转接器</strong>：沿用当前在装「{{ ch.adapter.name }}」（倍率 {{ ch.adapter.ratio|mm }}×），只调旋钮
+          {% endif %}
+        </div>
+        <div class="verdict-reason">{{ p.reason }}</div>
+      </div>
+    </div>
+
+    <div class="adjust-grid">
+      <div class="adjust-box">
+        <span class="adjust-label">调节前横移量（当前旋钮）</span>
+        <strong class="adjust-value">{{ p.x_before|signed_mm }} <small>mm</small></strong>
+      </div>
+      <div class="adjust-arrow">→</div>
+      <div class="adjust-box adjust-after">
+        <span class="adjust-label">调节后横移量（推荐目标）</span>
+        <strong class="adjust-value">{{ p.x_after|signed_mm }} <small>mm</small></strong>
+      </div>
+      <div class="adjust-box">
+        <span class="adjust-label">旋钮应转动的横移变化 Δx</span>
+        <strong class="adjust-value {{ 'text-ok' if p.delta|abs < 0.005 else 'text-warn' }}">{{ p.delta|signed_mm }} <small>mm</small></strong>
+        <small>
+          {% if p.delta|abs < 0.005 %}旋钮已在目标位置，无需转动
+          {% elif p.delta > 0 %}向 + 方向（坐标增大 / 大齿片方向）调节
+          {% else %}向 − 方向（坐标减小 / 小齿片方向）调节{% endif %}
+        </small>
+      </div>
+      <div class="adjust-box">
+        <span class="adjust-label">该设置下预计最大各挡误差</span>
+        <strong class="adjust-value text-ok">{{ p.worst_error|mm }} <small>mm</small></strong>
+        <small>容许 ±{{ ctx.params.tolerance|mm }} mm</small>
+      </div>
+    </div>
+
+    <form method="post" action="{{ url_for('main.confirm_installation', bike_id=ctx.bike.id) }}" class="confirm-bar">
+      <input type="hidden" name="adapter_id" value="{{ ch.adapter.id }}">
+      <label class="confirm-x">确认旋钮横移
+        <input type="number" step="0.001" name="knob_x_mm" value="{{ ch.x_rec|mm(3) }}" aria-label="确认旋钮横移量">
+        mm（默认取推荐值，可在可行区间内微调）
+      </label>
+      <button class="btn btn-success btn-lg" type="submit">✅ 师傅确认合格配置并装车（以最新读数为准）</button>
+      <span class="hint">提交时服务端会用数据库中最新参数与最新补测重新逐挡校验；通过后写入装车记录并恢复交车。</span>
+    </form>
+  {% else %}
+    <div class="advice-verdict">
+      <div class="verdict-icon">🚫</div>
+      <div>
+        <div class="verdict-title">当前数据下<strong>没有可行方案</strong></div>
+        <div class="verdict-reason">{{ ctx.plan.reason }}</div>
+        <ul class="checklist">
+          <li>核对齿片位置间距与各挡累计拉线量是否按同一挡位顺序录入；</li>
+          <li>对偏差最大的转接器/挡位补录旋钮零位实测，用实测替换估值后重算；</li>
+          <li>选择倍率更接近「齿距 ÷ 每挡拉线量」的转接器（样车约为 5.2 ÷ 2.6 = 2.00×）；</li>
+          <li>确认旋钮调节范围覆盖推荐横移区间；不要靠放大容许误差掩盖倍率不匹配。</li>
+        </ul>
+      </div>
+    </div>
+  {% endif %}
+</section>
+
+{# ===================== 3. 各转接器区间清单 ===================== #}
+<section class="card" id="intervals">
+  <div class="card-head">
+    <h1>③ 各转接器的公共横移区间</h1>
+    <p class="muted">区间 = 所有挡位「误差不超过 ±{{ ctx.params.tolerance|mm }}mm」所需旋钮横移的交集，再与旋钮范围
+      [{{ ctx.params.knob_min|mm }}, {{ ctx.params.knob_max|mm }}] mm 取交。绿色区间内任取 x 都能让每挡达标。</p>
+  </div>
+
+  {% if ctx.reports %}
+  <div class="table-wrap">
+    <table class="data-table interval-table">
+      <thead>
+        <tr>
+          <th>转接器</th><th>倍率</th><th>所需横移极差</th>
+          <th>理论交集区间 (mm)</th><th>旋钮范围内可行区间 (mm)</th>
+          <th>推荐 x (mm)</th><th>推荐点最大误差</th><th>结论 / 操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in ctx.reports %}
+        <tr class="{{ 'row-feasible' if r.feasible else 'row-infeasible' }}">
+          <td>
+            <strong>{{ r.adapter.name }}</strong>
+            {% if r.adapter.is_current %}<span class="badge badge-current">当前在装</span>{% endif %}
+          </td>
+          <td>{{ r.adapter.ratio|mm }}×</td>
+          <td>{{ r.spread|mm }}<br><small class="muted">q 从 {{ r.q_min|signed_mm }} 到 {{ r.q_max|signed_mm }}</small></td>
+          <td class="mono">[{{ r.raw_low|mm }}, {{ r.raw_high|mm }}]
+            {% if not r.raw_feasible %}<span class="badge badge-red">交集为空</span>{% endif %}
+          </td>
+          <td class="mono">
+            {% if r.feasible %}<strong class="text-ok">[{{ r.win_low|mm }}, {{ r.win_high|mm }}]</strong>{% else %}<span class="text-bad">[{{ r.win_low|mm }}, {{ r.win_high|mm }}] 无交集</span>{% endif %}
+          </td>
+          <td class="mono">{{ r.x_rec|mm(3) if r.x_rec is not none else '—' }}</td>
+          <td>{{ r.worst_at_rec|mm if r.worst_at_rec is not none else '—' }}</td>
+          <td class="op-cell">
+            {% if r.feasible %}
+              <form method="post" action="{{ url_for('main.confirm_installation', bike_id=ctx.bike.id) }}" class="inline-form confirm-mini">
+                <input type="hidden" name="adapter_id" value="{{ r.adapter.id }}">
+                <input type="hidden" name="knob_x_mm" value="{{ r.x_rec|mm(3) }}">
+                <button class="btn btn-success btn-sm" type="submit">确认此方案</button>
+              </form>
+              {% if not r.adapter.is_current %}
+              <form method="post" action="{{ url_for('main.make_current', bike_id=ctx.bike.id, adapter_id=r.adapter.id) }}" class="inline-form">
+                <button class="btn btn-outline btn-sm" type="submit">设为当前在装</button>
+              </form>
+              {% endif %}
+              <details class="gear-detail">
+                <summary>逐挡明细</summary>
+                <table class="data-table mini-table">
+                  <thead><tr><th>挡</th><th>齿片目标</th><th>零位基线</th><th>来源</th><th>所需 q</th><th>推荐 x 下误差</th></tr></thead>
+                  <tbody>
+                    {% for e in r.gears %}
+                    <tr>
+                      <td>{{ e.index }}</td>
+                      <td>{{ e.cog_pos|mm }}</td>
+                      <td>{{ e.baseline|mm }}</td>
+                      <td>{% if e.source == 'measured' %}<span class="badge badge-meas">实测替换</span>{% else %}<span class="badge badge-model">倍率估算</span>{% endif %}</td>
+                      <td class="mono">{{ e.required_x|signed_mm }}</td>
+                      <td class="mono {{ 'text-ok' if (e.baseline + (r.x_rec or 0) - e.cog_pos)|abs <= ctx.params.tolerance + 1e-7 else 'text-bad' }}">
+                        {{ (e.baseline + (r.x_rec or 0) - e.cog_pos)|signed_mm }}
+                      </td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </details>
+            {% else %}
+              <span class="badge badge-red">不可行</span>
+              <details class="gear-detail">
+                <summary>逐挡明细</summary>
+                <table class="data-table mini-table">
+                  <thead><tr><th>挡</th><th>齿片目标</th><th>零位基线</th><th>来源</th><th>所需 q</th></tr></thead>
+                  <tbody>
+                    {% for e in r.gears %}
+                    <tr>
+                      <td>{{ e.index }}</td><td>{{ e.cog_pos|mm }}</td><td>{{ e.baseline|mm }}</td>
+                      <td>{% if e.source == 'measured' %}<span class="badge badge-meas">实测替换</span>{% else %}<span class="badge badge-model">倍率估算</span>{% endif %}</td>
+                      <td class="mono">{{ e.required_x|signed_mm }}</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">说明：q_i = 齿片位置 − 零位基线；公共区间即 ⋂[q_i−tol, q_i+tol]。倍率不匹配时各挡 q 会随挡位发散，单靠一个共用旋钮无法全部对准。</p>
+  {% else %}
+    <div class="alert alert-warn">还没有转接器数据，请在上方录入至少一个转接器倍率后保存。</div>
+  {% endif %}
+</section>
+
+{# ===================== 4. 补录实测 ===================== #}
+<section class="card" id="measure">
+  <div class="card-head">
+    <h1>④ 补录旋钮零位单挡实测</h1>
+    <p class="muted">对某转接器，在<strong>旋钮零位</strong>实测某一挡的后拨轴向位置并录入；保存后该挡估值立即被实测替换（同一转接器+挡位以最新一条为准），并自动复核已确认的装车配置。</p>
+  </div>
+  <div class="two-col">
+    <form method="post" action="{{ url_for('main.add_measurement', bike_id=ctx.bike.id) }}" class="measure-form">
+      <div class="param-grid param-grid-3">
+        <label class="param-field">
+          <span>转接器</span>
+          <select name="adapter_id" required>
+            {% for a in ctx.adapters %}
+              <option value="{{ a.id }}">{{ a.name }}{{ '（当前在装）' if a.is_current }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="param-field">
+          <span>挡位</span>
+          <select name="gear_index" required>
+            {% for g in ctx.gears %}<option value="{{ g.index }}">第 {{ g.index }} 挡（齿片 {{ g.cog_pos|mm }} mm）</option>
+            {% else %}{% for i in range(1, 8) %}<option value="{{ i }}">第 {{ i }} 挡</option>{% endfor %}{% endfor %}
+          </select>
+        </label>
+        <label class="param-field">
+          <span>零位实测后拨位置 (mm)</span>
+          <input type="number" step="0.01" name="measured_pos_mm" placeholder="如 15.72" required>
+        </label>
+        <label class="param-field">
+          <span>实测时间（可选）</span>
+          <input type="datetime-local" name="measured_at">
+        </label>
+        <label class="param-field param-wide">
+          <span>备注（可选）</span>
+          <input type="text" name="note" placeholder="如：换线后首次复测、导轮中心对齐读数…">
+        </label>
+      </div>
+      <button class="btn btn-primary" type="submit">📝 补录实测并替换该挡估值</button>
+    </form>
+
+    <div class="table-wrap">
+      <h2 class="section-title">该车最新补测（最近 8 条）</h2>
+      <table class="data-table mini-table">
+        <thead><tr><th>时间</th><th>转接器</th><th>挡</th><th>实测 mm</th><th>备注</th></tr></thead>
+        <tbody>
+          {% for m in ctx.latest_meas %}
+          <tr>
+            <td class="nowrap">{{ m.measured_at }}</td>
+            <td>{{ m.adapter_name }}</td>
+            <td>{{ m.gear_index }}</td>
+            <td><strong class="mono">{{ m.measured_pos_mm|mm }}</strong></td>
+            <td class="cell-muted">{{ m.note or '—' }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="5" class="cell-muted center">暂无补测记录；样车已带 2 条 AD-200 实测。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p><a class="btn btn-ghost btn-sm" href="{{ url_for('main.records', bike_id=ctx.bike.id) }}#measure">查看全部实测与装车记录 →</a></p>
+    </div>
+  </div>
+</section>
+
+{# ===================== 5. 最近装车记录 ===================== #}
+<section class="card" id="installations">
+  <div class="card-head">
+    <h1>⑤ 最近装车 / 交车记录</h1>
+    <p class="muted">每次师傅确认合格配置都新增一条记录；失准的确认会被标记暂停，历史记录与原装车记录均保留。</p>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead><tr><th>#</th><th>时间</th><th>转接器</th><th>调节前 x</th><th>确认 x（调节后）</th><th>换件</th><th>状态</th><th>原因 / 快照</th></tr></thead>
+      <tbody>
+        {% for ins in ctx.recent_installations %}
+        <tr>
+          <td>{{ ins.id }}</td>
+          <td class="nowrap">{{ ins.created_at }}</td>
+          <td>{{ ins.adapter_name }} <small class="muted">{{ ins.ratio|mm }}×</small></td>
+          <td class="mono">{{ ins.x_before_mm|signed_mm if ins.x_before_mm is not none else '—' }}</td>
+          <td class="mono"><strong>{{ ins.knob_x_mm|signed_mm }}</strong></td>
+          <td>{{ '是' if ins.switch_adapter else '否' }}</td>
+          <td>{% if ins.status == 'confirmed' %}<span class="badge badge-green">合格 · 可交车</span>{% else %}<span class="badge badge-red">暂停交车</span>{% endif %}</td>
+          <td class="cell-muted">
+            {% if ins.status == 'paused' %}<span class="text-bad">{{ ins.pause_reason }}</span>
+            {% else %}已按最新读数校验通过（±{{ ins.tolerance_mm|mm }}mm）{% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="cell-muted center">暂无装车确认记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p><a class="btn btn-outline btn-sm" href="{{ url_for('main.records', bike_id=ctx.bike.id) }}">进入完整记录页（含原装车记录）→</a></p>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

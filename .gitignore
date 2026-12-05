@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# SQLite 运行数据（保留 data/ 目录与 .gitkeep，不提交数据库文件）
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+
+# 本地环境
+.env

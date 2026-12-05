@@ -1,0 +1,15 @@
+.git
+.gitignore
+data/*.db
+data/*.db-*
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+scripts/
+README.md
+DELIVERY.md
+*.md
+.vscode/
+.idea/

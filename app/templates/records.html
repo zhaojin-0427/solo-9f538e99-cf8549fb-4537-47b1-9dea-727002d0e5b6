@@ -1,0 +1,167 @@
+{% extends "base.html" %}
+{% block title %}实测 / 装车记录 · 拉线转接器试配台{% endblock %}
+
+{% block content %}
+{% if empty %}
+  <section class="card narrow">
+    <h1>暂无车辆与记录</h1>
+    <p class="muted">请先回到<a href="{{ url_for('main.index') }}">试配页</a>创建车辆或等待样车数据初始化。</p>
+  </section>
+{% else %}
+<section class="toolbar card">
+  <form method="get" action="{{ url_for('main.records') }}" class="bike-switch">
+    <label for="bike_id">车辆</label>
+    <select id="bike_id" name="bike_id" onchange="this.form.submit()">
+      {% for b in bikes %}
+        <option value="{{ b.id }}" {{ 'selected' if ctx.bike.id == b.id }}>{{ b.name }}</option>
+      {% endfor %}
+    </select>
+    <noscript><button class="btn btn-ghost" type="submit">切换</button></noscript>
+  </form>
+  <a class="btn btn-primary" href="{{ url_for('main.index', bike_id=ctx.bike.id) }}">← 返回试配页</a>
+</section>
+
+{# ===================== 交车状态 ===================== #}
+<section class="card" id="delivery">
+  <div class="card-head">
+    <h1>交车状态</h1>
+    <p class="muted">以该车<strong>最新一条装车记录</strong>为准；已确认配置经最新读数复核失准会自动暂停交车，师傅重新确认合格配置后才恢复。</p>
+  </div>
+  {% set d = ctx.delivery %}
+  <div class="delivery-banner {{ 'is-confirmed' if d and d.status == 'confirmed' else ('is-paused' if d and d.status == 'paused' else 'is-none') }}">
+    <div class="delivery-main">
+      <div class="delivery-title">
+        {% if d and d.status == 'confirmed' %}
+          <span class="status-dot dot-green"></span><strong>可交车</strong>
+          <span class="badge badge-green">最新确认 #{{ d.id }}</span>
+        {% elif d and d.status == 'paused' %}
+          <span class="status-dot dot-red"></span><strong>暂停交车</strong>
+          <span class="badge badge-red">最新确认 #{{ d.id }} 已失准</span>
+        {% else %}
+          <span class="status-dot dot-gray"></span><strong>未确认</strong>
+        {% endif %}
+      </div>
+      {% if d %}
+        <div class="delivery-meta">
+          {{ d.adapter_name }}（{{ d.ratio|mm }}×）· 旋钮横移 {{ d.knob_x_mm|signed_mm }} mm ·
+          容差 ±{{ d.tolerance_mm|mm }} mm · 确认于 {{ d.created_at }}
+          {% if d.status_changed_at %} · 状态变更 {{ d.status_changed_at }}{% endif %}
+        </div>
+        {% if d.status == 'paused' %}<div class="pause-reason">{{ d.pause_reason }}</div>{% endif %}
+      {% endif %}
+    </div>
+    <div class="recheck-form">
+      <form method="post" action="{{ url_for('main.recheck', bike_id=ctx.bike.id) }}">
+        <button class="btn btn-outline" type="submit">按最新读数立即复核</button>
+      </form>
+      <a class="btn btn-success" href="{{ url_for('main.index', bike_id=ctx.bike.id) }}#advice">去重新确认</a>
+    </div>
+  </div>
+</section>
+
+{# ===================== 装车记录 ===================== #}
+<section class="card" id="installations">
+  <div class="card-head">
+    <h1>装车确认记录（SQLite · 追加留痕）</h1>
+    <p class="muted">每次确认新增一行，包含调节前后横移、是否换转接器与当时的逐挡快照；失准只改状态并写事件，不删除历史。</p>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>#</th><th>确认时间</th><th>转接器 / 倍率</th><th>调节前 x</th><th>调节后 x</th>
+          <th>换转接器</th><th>确认人</th><th>状态</th><th>详情 / 快照</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ins in inst_rows %}
+        <tr class="{{ 'row-paused' if ins.status == 'paused' else '' }}">
+          <td>{{ ins.id }}</td>
+          <td class="nowrap">{{ ins.created_at }}{% if ins.status_changed_at %}<br><small class="muted">变更 {{ ins.status_changed_at }}</small>{% endif %}</td>
+          <td>{{ ins.adapter_name }}<br><small class="muted">{{ ins.ratio|mm }}×</small></td>
+          <td class="mono">{{ ins.x_before_mm|signed_mm if ins.x_before_mm is not none else '—' }}</td>
+          <td class="mono"><strong>{{ ins.knob_x_mm|signed_mm }}</strong></td>
+          <td>{% if ins.switch_adapter %}<span class="badge badge-warn">是</span>{% else %}否{% endif %}</td>
+          <td>{{ ins.confirmed_by }}</td>
+          <td>
+            {% if ins.status == 'confirmed' %}<span class="badge badge-green">合格 · 可交车</span>
+            {% else %}<span class="badge badge-red">暂停交车</span>{% endif %}
+            {% if ins.pause_reason %}<div class="pause-reason inline">{{ ins.pause_reason }}</div>{% endif %}
+          </td>
+          <td>
+            <details class="snapshot-details">
+              <summary>查看逐挡快照</summary>
+              <pre class="snapshot-pre">{{ ins.snapshot_json | pretty_json }}</pre>
+            </details>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="9" class="cell-muted center">还没有装车确认记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ===================== 实测记录 ===================== #}
+<section class="card" id="measure">
+  <div class="card-head">
+    <h1>零位实测记录（SQLite）</h1>
+    <p class="muted">同一「转接器 + 挡位」以最新一条实测为准参与计算；全部历史追加保存。</p>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead><tr><th>ID</th><th>补录时间</th><th>实测时间</th><th>转接器</th><th>挡位</th><th>实测后拨位置 (mm)</th><th>备注</th></tr></thead>
+      <tbody>
+        {% for m in meas_rows %}
+        <tr>
+          <td>{{ m.id }}</td>
+          <td class="nowrap">{{ m.created_at }}</td>
+          <td class="nowrap">{{ m.measured_at }}</td>
+          <td>{{ m.adapter_name }}</td>
+          <td>第 {{ m.gear_index }} 挡</td>
+          <td><strong class="mono">{{ m.measured_pos_mm|mm }}</strong></td>
+          <td class="cell-muted">{{ m.note or '—' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="cell-muted center">暂无实测记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ===================== 事件日志 ===================== #}
+<section class="card" id="events">
+  <div class="card-head"><h1>交车状态流转日志</h1></div>
+  <ul class="event-log">
+    {% for e in events %}
+    <li class="event-event-{{ e.event }}">
+      <span class="event-time">{{ e.created_at }}</span>
+      <span class="event-tag badge {{ 'badge-green' if e.event == 'confirmed' else ('badge-red' if e.event == 'paused' else 'badge-model') }}">{{ e.event }}</span>
+      <span class="event-detail">{{ e.detail }}</span>
+    </li>
+    {% else %}
+    <li class="cell-muted">暂无事件。</li>
+    {% endfor %}
+  </ul>
+</section>
+
+{# ===================== 原装车记录（只读） ===================== #}
+<section class="card original-card" id="original">
+  <div class="card-head">
+    <h1>🔒 原装车记录（只读存档，照留不改）</h1>
+    <p class="muted">换手柄前的原始车辆数据单独存档，页面不提供编辑/删除入口；试配、补测、确认均不会覆盖这些记录。</p>
+  </div>
+  {% for rec in ctx.original_records %}
+  <div class="original-record">
+    <div class="original-title">{{ rec.title }} <small class="muted">存档于 {{ rec.created_at }}</small></div>
+    <pre class="snapshot-pre">{{ rec.payload_json | pretty_json }}</pre>
+    {% if rec.note %}<div class="hint">备注：{{ rec.note }}</div>{% endif %}
+  </div>
+  {% else %}
+  <p class="cell-muted">暂无原装车记录。</p>
+  {% endfor %}
+</section>
+{% endif %}
+{% endblock %}

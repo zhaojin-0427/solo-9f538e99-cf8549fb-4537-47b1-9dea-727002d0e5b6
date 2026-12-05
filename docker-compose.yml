@@ -1,0 +1,22 @@
+services:
+  fitting-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cable-adapter-fit:1.0
+    container_name: cable-adapter-fit
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在挂载卷里，容器重建后实测/装车记录不丢
+      FIT_DB: /data/fit.db
+      SECRET_KEY: ${SECRET_KEY:-local-dev-secret-change-me}
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 8s
+      retries: 5
