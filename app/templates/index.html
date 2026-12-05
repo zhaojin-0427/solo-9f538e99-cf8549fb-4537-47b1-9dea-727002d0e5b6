@@ -31,6 +31,23 @@
 
 {# ===================== 交车状态横幅 ===================== #}
 {% set d = ctx.delivery %}
+{% if stale_prompt %}
+<section class="card alert alert-warn stale-prompt" id="stale-prompt">
+  <div><strong>⚠️ 确认期间试配数据已更新：</strong>
+    页面基于数据版本 v{{ stale_prompt.expected_version }}，当前已是
+    v{{ stale_prompt.current_version }}（同车有补测或参数修改先保存）。
+    为避免拿旧读数交车，本次确认未写入。请二选一：
+  </div>
+  <form method="post" action="{{ url_for('main.confirm_installation', bike_id=ctx.bike.id) }}" class="confirm-bar">
+    <input type="hidden" name="adapter_id" value="{{ stale_prompt.adapter_id }}">
+    <input type="hidden" name="knob_x_mm" value="{{ stale_prompt.knob_x_mm }}">
+    <input type="hidden" name="data_version" value="{{ stale_prompt.current_version }}">
+    <input type="hidden" name="use_latest" value="1">
+    <button class="btn btn-success" type="submit">用最新读数复验该设定（转接器 {{ stale_prompt.adapter_id }} / x={{ stale_prompt.knob_x_mm|mm(3) }}mm）</button>
+    <a class="btn btn-outline" href="{{ url_for('main.index', bike_id=ctx.bike_id) }}#advice">刷新页面后再确认</a>
+  </form>
+</section>
+{% endif %}
 <section id="delivery-banner" class="delivery-banner {{ 'is-confirmed' if d and d.status == 'confirmed' else ('is-paused' if d and d.status == 'paused' else 'is-none') }}">
   <div class="delivery-main">
     <div class="delivery-title">
@@ -54,6 +71,7 @@
   <form method="post" action="{{ url_for('main.recheck', bike_id=ctx.bike.id) }}" class="recheck-form">
     <button class="btn btn-outline" type="submit">按最新读数复核</button>
     <a class="btn btn-ghost" href="{{ url_for('main.records', bike_id=ctx.bike.id) }}#delivery">查看记录</a>
+    <span class="hint">页面数据版本 v{{ ctx.data_version }}</span>
   </form>
 </section>
 
@@ -251,12 +269,13 @@
 
     <form method="post" action="{{ url_for('main.confirm_installation', bike_id=ctx.bike.id) }}" class="confirm-bar">
       <input type="hidden" name="adapter_id" value="{{ ch.adapter.id }}">
+      <input type="hidden" name="data_version" value="{{ ctx.data_version }}">
       <label class="confirm-x">确认旋钮横移
         <input type="number" step="0.001" name="knob_x_mm" value="{{ ch.x_rec|mm(3) }}" aria-label="确认旋钮横移量">
         mm（默认取推荐值，可在可行区间内微调）
       </label>
       <button class="btn btn-success btn-lg" type="submit">✅ 师傅确认合格配置并装车（以最新读数为准）</button>
-      <span class="hint">提交时服务端会用数据库中最新参数与最新补测重新逐挡校验；通过后写入装车记录并恢复交车。</span>
+      <span class="hint">提交时服务端在同一写事务内用最新参数与最新补测重新逐挡校验；通过后写入装车记录（含逐挡快照）并恢复交车。当前页面数据版本 v{{ ctx.data_version }}，若提交前同车数据有更新，会提示用新值复验或刷新。</span>
     </form>
   {% else %}
     <div class="advice-verdict">
@@ -314,6 +333,7 @@
             {% if r.feasible %}
               <form method="post" action="{{ url_for('main.confirm_installation', bike_id=ctx.bike.id) }}" class="inline-form confirm-mini">
                 <input type="hidden" name="adapter_id" value="{{ r.adapter.id }}">
+                <input type="hidden" name="data_version" value="{{ ctx.data_version }}">
                 <input type="hidden" name="knob_x_mm" value="{{ r.x_rec|mm(3) }}">
                 <button class="btn btn-success btn-sm" type="submit">确认此方案</button>
               </form>

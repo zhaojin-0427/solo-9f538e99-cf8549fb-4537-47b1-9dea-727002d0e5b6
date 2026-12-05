@@ -213,3 +213,10 @@ input:focus, select:focus { outline: 3px solid rgba(29,78,216,.18); border-color
   .adjust-grid { grid-template-columns: 1fr; }
   .topbar-inner { padding: .6rem .8rem; }
 }
+
+/* ---------- 数据版本 / 暂停快照 / 版本冲突提示 ---------- */
+.stale-prompt { border-color: #f59e0b; background: #fffbeb; display: flex; flex-direction: column; gap: .6rem; }
+.stale-prompt .confirm-bar { margin: 0; flex-wrap: wrap; }
+.snapshot-title { font-size: .85rem; margin: .7rem 0 .25rem; color: var(--text); }
+.snapshot-paused { border: 1px solid #fca5a5; background: #1f1214; color: #fee2e2; }
+.delivery-banner .hint { margin: 0; align-self: center; }

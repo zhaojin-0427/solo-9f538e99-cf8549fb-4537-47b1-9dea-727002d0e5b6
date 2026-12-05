@@ -57,6 +57,7 @@
       <a class="btn btn-success" href="{{ url_for('main.index', bike_id=ctx.bike.id) }}#advice">去重新确认</a>
     </div>
   </div>
+  <p class="hint">本页试配数据与交车状态在同一数据库快照事务内读取；当前试配数据版本 <strong>v{{ ctx.data_version }}</strong>（每次补测/参数保存/在装切换 +1）。</p>
 </section>
 
 {# ===================== 装车记录 ===================== #}
@@ -91,6 +92,12 @@
           <td>
             <details class="snapshot-details">
               <summary>查看逐挡快照</summary>
+              {% if ins.status == 'paused' and ins.pause_snapshot_json %}
+              <div class="hint">下方含两份快照：<strong>暂停快照</strong>（失准当时最新读数 + 原确认旋钮设定的逐挡误差）与确认快照。</div>
+              <h4 class="snapshot-title">⏸️ 暂停时逐挡快照（与暂停状态同一事务留存）</h4>
+              <pre class="snapshot-pre snapshot-paused">{{ ins.pause_snapshot_json | pretty_json }}</pre>
+              {% endif %}
+              <h4 class="snapshot-title">✅ 确认时逐挡快照</h4>
               <pre class="snapshot-pre">{{ ins.snapshot_json | pretty_json }}</pre>
             </details>
           </td>

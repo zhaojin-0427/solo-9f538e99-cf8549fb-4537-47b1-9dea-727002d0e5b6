@@ -60,14 +60,26 @@ def seed_if_empty(conn: sqlite3.Connection) -> bool:
 
     用 ``BEGIN IMMEDIATE`` 把“判空 + 播种”包成原子写事务，
     避免 gunicorn 多 worker / 多进程首次启动时重复播种。
+    （连接已关闭隐式事务，显式 BEGIN/COMMIT 管理。）
     """
-    conn.execute("BEGIN IMMEDIATE")
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        owned_tx = True
+    else:
+        owned_tx = False
     count = conn.execute("SELECT COUNT(*) AS c FROM bikes").fetchone()["c"]
     if count:
-        conn.commit()
+        if owned_tx:
+            conn.commit()
         return False
-    _seed_sample(conn)
-    conn.commit()
+    try:
+        _seed_sample(conn)
+        if owned_tx:
+            conn.commit()
+    except Exception:
+        if owned_tx:
+            conn.rollback()
+        raise
     return True
 
 
@@ -113,6 +125,12 @@ def _seed_sample(conn: sqlite3.Connection) -> None:
         (SAMPLE_BIKE_NAME, "内置样车：用于演示试配、补测替换、暂停交车与重新确认流程"),
     )
     bike_id = cur.lastrowid
+
+    # 试配数据版本从 v1 开始；任何补测/参数保存都会在同一写事务内 +1
+    conn.execute(
+        "INSERT INTO bike_data_versions (bike_id, data_version) VALUES (?, 1)",
+        (bike_id,),
+    )
 
     conn.execute(
         """INSERT INTO bike_params

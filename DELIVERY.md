@@ -1,132 +1,106 @@
-# 收尾核对报告：拉线转接器试配台
+# 收尾核对报告：拉线转接器试配台（交车复核并发修复）
 
 交付时间：2026-12-05 ｜ 分支：main ｜ 工作区：`/workspace`
 
-## 一、交付物清单
+本次针对“一位师傅确认装车、另一位同时给同一辆车补测，超差配置有时被标成
+可交车；复核没做完就停机、重启后误判”的问题，重做了交车复核的事务与
+一致性设计。沿用原 SQLite 库（含旧库自动迁移）、Docker Compose 启动方式
+与网页演示形态。
 
-| 文件 | 作用 |
+## 一、问题根因（修复前）
+
+1. **补测与确认交叠误判**：写库 `commit()` 与后续复核分散在多个独立事务里。
+   确认请求先按旧数据校验通过，期间另一连接的补测先提交，确认未在同一
+   事务内重读最新值就写入 `confirmed` —— 超差配置被标成可交车。
+2. **复核中断 / 重启误判**：复核的多次 UPDATE/INSERT 与触发它的写入不在
+   同一原子事务，进程中途终止留下半成品；重启后也没有恢复机制。
+3. **读侧无一致时点**：试配页/记录页/报告接口内多次 SELECT 各自独立，
+   可能把 A 时点的试配数据与 B 时点的交车状态拼在同一响应里。
+
+## 二、实际修复（对照本次需求逐条）
+
+| 需求 | 修复实现 |
 | --- | --- |
-| `app/fit.py` | 纯计算引擎：倍率估算、实测替换、公共横移区间交集、minimax 推荐、配置合格校验、调整计划 |
-| `app/db.py` | SQLite schema 与连接（外键、WAL、busy_timeout） |
-| `app/seed.py` | 样车数据播种（并发安全 `BEGIN IMMEDIATE`） |
-| `app/service.py` | 上下文装载、最新读数映射、失准自动暂停复核、确认快照 |
-| `app/main.py` | Flask 应用工厂、全部路由、表单解析与服务端校验、JSON 报告接口 |
-| `app/templates/base.html`、`index.html`、`records.html` | 试配页与记录页（中文车间 UI） |
-| `app/static/style.css`、`app/static/app.js` | 样式与动态增删挡位/转接器行 |
-| `tests/test_fit_math.py`（10 例）、`tests/test_workflow.py`（7 例）、`tests/conftest.py` | pytest 套件，每例独立临时 SQLite |
-| `scripts/selftest_scenarios.py` | 三情形端到端演练脚本（20 项核对） |
-| `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`requirements.txt` | 容器化启动（`docker compose up --build` → :8000） |
-| `pytest.ini`、`.gitignore`、`data/.gitkeep`、`README.md` | 测试配置、忽略规则、数据卷目录、使用文档 |
+| 补测/改参数使已确认配置超差时暂停交车，留存当时逐挡快照 | 复核仍在写事务内进行；暂停时新增 `installations.pause_snapshot_json`，保存“当时最新读数 + 原确认旋钮设定”的逐挡基线/来源/误差/合格标志，与 `paused` 状态、暂停原因、`delivery_events` 同一事务写入；记录页可展开暂停快照 |
+| 新值、复核后的交车状态、流转记录一起生效 | 所有写路由（补测、参数保存、在装切换、确认、手动复核）统一在 `db.write_tx`（`BEGIN IMMEDIATE`）单事务内完成“写新值 → 复核 → 状态 → 快照 → 事件 → 版本号”，要么全可见要么全回滚 |
+| 复核失败或中途重启，沿用上一份完整结果 | 连接关闭隐式事务（`isolation_level=None`）+ 显式事务；异常/进程终止时未提交事务整体回滚，库内始终是上一份完整结果。启动时 `service.recover_pending_rechecks()` 做幂等恢复复核，只对新发现的失准写暂停与事件，合格记录不动、不重复留痕 |
+| 确认时用同一组最新数据校验并留逐挡快照，超限退回 | `service.confirm_installation` 在写事务内先 `SELECT` 车辆行加锁，再用事务内最新参数/齿片/拉线/最新实测逐挡复验；超限抛 `ConfirmationRejected`，事务回滚、不写任何记录；通过才写带逐挡快照的 `installations` 与 `confirmed` 事件 |
+| 确认期间同车新值先保存：可用新值复验原设定，也可刷新后再确认 | 新增 `bike_data_versions` 版本表，每次试配数据变更在同事务 +1；确认表单携带页面版本，落后时返回 302 引导页（不写入），提供“用最新读数复验该设定（`use_latest=1`）”与“刷新页面后再确认”两个按钮；用新值复验仍超限则拒绝 |
+| 试配页、记录页、报告接口每次给出同一时点的数据与状态 | 三个读出口统一在 `db.snapshot_read`（`BEGIN` 快照事务）内装载，记录页的全量明细也在同一快照事务读取；响应中带 `data_version`，页面显示 v 号 |
+| 沿用原 SQLite 库 | 表结构保留，`init_db` 增加幂等迁移：`ALTER TABLE` 补 `pause_snapshot_json` 列、建 `bike_data_versions` 并为旧车辆补 v1；已在旧库副本上验证数据零丢失 |
+| Docker Compose 启动、网页演示 | `Dockerfile`/`docker-compose.yml` 不变（gunicorn `--preload -w2` + `./data:/data` 卷）；WAL + `busy_timeout=10000` 支撑多 worker |
 
-## 二、已实现（对照需求逐条）
+### 改动文件
 
-1. **Flask 试配页** `/`：车辆切换/新建；参数表单覆盖
-   齿片位置、各挡累计拉线量、转接器位移倍率、容许误差、旋钮调节范围
-   （最小/最大）、当前旋钮横移；所有输入与展示均标注 **mm**，支持动态
-   增删挡位行与转接器行，服务端严格校验（非数字、容差≤0、范围颠倒、
-   倍率≤0、重名、越界挡位等），校验失败回显输入且不落库。
-2. **倍率估算 + 共用旋钮**：零位基线 `b_i = r × pull_i`；同一转接器的
-   所有挡叠加同一个旋钮横移 `x`，误差 `b_i+x−cog_i`。
-3. **各转接器横移区间**：逐转接器输出每挡 `q_i=cog_i−b_i`、所需横移
-   极差、理论交集 `[q_max−tol, q_min+tol]`、与旋钮范围取交后的
-   **可行区间** `[L,U]`、推荐 `x_rec` 与推荐点最大误差；页面有汇总表
-   和可展开的逐挡明细（标注“倍率估算/实测替换”），另有
-   `GET /api/bikes/<id>/report` JSON。
-4. **补录实测替换估值**：`POST /bikes/<id>/measurements` 录入
-   “某转接器 + 某挡位 + 旋钮零位实测后拨位置”（含时间/备注）；
-   同一 `(adapter, gear)` 按最大 id 取最新，计算时该挡直接用实测替换
-   倍率估值；实测历史全部保留在 `measurements` 表。
-5. **确认以最新读数为准**：`POST /bikes/<id>/confirm` 在提交瞬间用
-   库内最新参数与最新实测重新逐挡校验，越限即拒绝、不写记录；通过才
-   写 `installations`（含调节前 x、确认 x、容差/范围、是否换件、
-   逐挡快照 JSON、确认人）。
-6. **失准暂停交车**：补测、保存试配参数、手动复核都会调用
-   `reevaluate_bike()`；任何 `confirmed` 记录在最新读数下出现超限即
-   置 `paused`，写入中文原因（如“第 4 挡误差 +4.40mm（偏 + 方向，
-   限 ±0.80mm）”）与 `delivery_events`；试配页/记录页红色横幅与
-   记录状态同步。
-7. **原装车记录照留**：`original_records` 表随样车写入换手柄前的原车
-   配置 JSON；记录页只读展示，全应用没有任何编辑/删除该表的路由或代码；
-   测试断言暂停流程后原装记录仍在、内容未变。
-8. **一套调整建议**：`build_plan()` 先看当前在装转接器是否可行——可行
-   则“不换转接器、只调旋钮”；不可行而其他转接器可行则选对齐质量最优者
-   并标“建议更换转接器”；都不可行给出倍率极差/旋钮行程两类诊断。
-   建议卡明示**是否换转接器、调节前横移量、调节后横移量、Δx 与方向、
-   预计最大误差**，并带一键确认表单。
-9. **重新确认才恢复交车**：交车状态以该车**最新一条**装车记录为准；
-   暂停后师傅按建议调旋钮或换件再次确认会新增 `confirmed` 记录，状态
-   自动恢复“可交车”；旧 `paused` 记录与事件全部保留。
-10. **SQLite 持久化 + 样车数据**：7 速样车（齿片 0…31.2mm 间距 5.2、
-    累计拉线 0…15.6mm 步长 2.6，正确倍率 2.00），候选 AD-200(2.00，
-    在装)、AD-185(1.85)、AD-210(2.10)，2 条 AD-200 零位实测
-    （5.35/25.80，小偏差仍合格），1 条已确认 AD-200@0 装车记录与
-    事件，1 条原装车记录。
-11. **Docker Compose**：`Dockerfile`（python:3.12-slim、Flask 3.0.3、
-    gunicorn 23、非 root 无关、内置 urllib 健康检查、`--preload`）、
-    `docker-compose.yml`（8000 端口、`./data:/data` 卷、`FIT_DB=/data/fit.db`、
-    健康检查、restart 策略）。
+- `app/db.py`：显式事务连接（`isolation_level=None`）、`write_tx` /
+  `snapshot_read` 上下文、schema 新增版本表与暂停快照列、旧库迁移、
+  teardown 兜底回滚。
+- `app/service.py`：版本号读写、暂停/确认两套逐挡快照、`reevaluate_bike`
+  改为不自行 commit（事务内复用）、`confirm_installation` 单事务确认与
+  `StaleDataError`/`ConfirmationRejected`、`recover_pending_rechecks`
+  启动恢复、测试钩子 `HOOKS`（生产空操作）。
+- `app/main.py`：全部路由按“快照读 / 单写事务”重划事务边界；确认路由
+  处理版本落后与复验拒绝；应用工厂启动时调用恢复。
+- `app/seed.py`：样车初始化写入 v1 版本行；播种事务可嵌套复用。
+- `app/templates/index.html`、`records.html`、`static/style.css`：
+  版本号展示、版本冲突提示条与“用最新复验/刷新”按钮、暂停快照展开。
+- `tests/test_concurrency_recovery.py`（新增 12 例）、
+  `scripts/selftest_scenarios.py`（扩成六情形 35 项核对）、README/本文档。
 
 ## 三、已验证（本环境实际执行）
 
-运行环境：Linux，Python 3.11 独立 venv（`/tmp/fitvenv`），依赖按
-`requirements.txt` 对齐为 **Flask 3.0.3 / Werkzeug 3.1.9 / Jinja2 3.1.6 /
-gunicorn 23.0.0**；本沙箱**没有 docker CLI 与 daemon**（详见待补）。
+运行环境：Linux，Python 3.11.2，SQLite 3.40.1，依赖按 `requirements.txt`
+安装为 **Flask 3.0.3 / gunicorn 23.0.0**（另装 pytest）。本沙箱**没有
+docker CLI/daemon**（见待补）。
 
-1. **单元 + 端到端测试：`17 passed`**
-   - `tests/test_fit_math.py` 10 例：精确倍率区间、低倍率极差超限、
-     实测替换、旋钮范围截断、逐挡违规校验、建议优先当前件与前后量、
-     当前件不可行时建议换件、**调旋钮抵消系统零位偏移**、
-     **换新倍率正确的转接器修正失准**、无方案诊断。
-   - `tests/test_workflow.py` 7 例：样车健康且原装记录保留；
-     **补测第 4 挡 20.00mm 使记录 #1 自动 paused（+4.40mm）**；
-     **7 挡系统性 +1.2mm 偏移下 x=0 确认被拒、x=−1.20 重新确认生成
-     #2 并恢复交车、旧记录留 paused**；
-     **旧 AD-200 实测斜率 1.80 失准 → 录入新件 AD-200R(2.00) →
-     建议“更换转接器” → 确认新件（switch=1）恢复交车**；
-     表单 400 校验不落库；合法保存后建议前后量正确；非法挡位拒绝补测。
-   - 复现：`/tmp/fitvenv/bin/python -m pytest -q` → `17 passed`。
-2. **三情形演练脚本：20 项核对全部通过**
-   `/tmp/fitvenv/bin/python scripts/selftest_scenarios.py`，输出含
-   情形 A（失准暂停）、B（调旋钮 −1.20 修正+拒绝旧设置+重新确认）、
-   C（换 AD-200R 修正+换件标记+历史保留）的逐条 ✅。
-3. **真实 WSGI 冒烟（与容器同一启动命令）**：
-   `gunicorn --preload --bind 0.0.0.0:8000 --workers 2 app.main:app`
-   （gunicorn 23.0.0、Flask 3.0.3）下 `/healthz` → `{"ok":true}`、
-   `/` 与 `/records` 均 HTTP 200（31KB/10KB 渲染）、
-   `/api/bikes/1/report` 返回 3 个转接器区间与计划；
-   另在 8001 临时库用真实 HTTP POST 走通“补测→302→API paused→
-   记录页显示 +4.40mm 原因→recheck 302”。
-4. **首次启动播种并发验证**：删除全新 DB 后分别以
-   `--preload -w2`（Docker CMD 形态）和无 preload `-w3` 启动，
-   两库均恰好 `bikes=1 / gears=7 / adapters=3 / installations=1 /
-   measurements=2 / original_records=1`，gunicorn 日志无
-   traceback/locked（`BEGIN IMMEDIATE` + WAL 生效）。
-5. **配置与编译核对**：`docker-compose.yml` 经 PyYAML 解析通过
-   （服务/端口/卷/构建上下文正确）；Dockerfile `COPY` 源 `app/`、
-   `requirements.txt` 存在；`python -m compileall app scripts tests` 通过。
-6. 收尾已删除本地验证产生的 `data/fit.db*` 与 `__pycache__/.pytest_cache`，
-   交付目录仅保留 `data/.gitkeep`；下次启动（含容器）会重新播种样车。
+1. **pytest：29 passed，连跑 5 轮全绿无抖动**
+   - 原 17 例（数学 10 + 工作流 7）全部保持通过；
+   - 新增 12 例覆盖：正常确认基线；**补测与确认双向交叠**（确认持锁时
+     补测等待、补测持锁时确认等待）；读侧在写事务打开期间只读到旧完整
+     快照；试配页/记录页/API 同一时点；**版本落后拒绝并可用新值复验**
+     （合格放行 / 超差仍拒）；**复核中断事务回滚沿用旧结果**；
+     **重启恢复补齐且幂等**；暂停状态/快照/事件/版本同事务生效；
+     手动复核留事件。
+   - 复现：`python3 -m pytest -q`。
+2. **六情形演练脚本：35 项核对全部通过**
+   `python3 scripts/selftest_scenarios.py`，含情形 D（确定性交叠，验证
+   超差配置不会被标可交车）、E（版本冲突两段式）、F（中断回滚 + 重启恢复）。
+3. **真实 gunicorn WSGI 冒烟（与 Dockerfile 同一启动命令，2 worker）**
+   `gunicorn --preload --bind 0.0.0.0:8011 --workers 2 app.main:app`：
+   - `/healthz` 200；`/`、`/records` 200；报告接口返回版本与状态；
+   - 真实 HTTP 走通“合格补测 → 确认 #2 → 超差补测 → 暂停（暂停快照
+     第 4 挡误差 +4.40、within_tolerance=false）→ 旧版本确认 302 引导 →
+     use_latest 复验被拒且不增记录 → 手动复核”；
+   - 杀进程重启后状态完整保留、事件不重复、日志无 traceback/locked。
+4. **并发压力**：
+   - 直接 SQLite 层 8 线程 40 个混合读写事务，全部成功，每次提交后核对
+     “所有 confirmed 记录在最新读数下逐挡合格”不变式成立，版本准确到 v41；
+   - HTTP 层对双 worker 打 20 写 + 20 读并发，全部 200/302，gunicorn 日志
+     0 个 locked/OperationalError。
+5. **旧库迁移**：把修复前的 `data/fit.db` 复制到临时路径用新应用打开，
+   新列/版本表补齐、版本 v1、原确认记录与事件原样保留。
+6. `python -m compileall app scripts tests` 通过；已清理 `__pycache__`、
+   `.pytest_cache` 等本地产物。
 
 ## 四、待补 / 限制（如实说明）
 
-1. **未在本机实际执行 `docker compose up --build`**：该沙箱无
-   `docker`/`docker-compose` 二进制、无 `/var/run/docker.sock`、无 root，
-   也无 podman/nerdctl。已用与 Dockerfile 相同的 Python 依赖版本和
-   gunicorn 命令在宿主机完成等价验证，compose YAML 与 Dockerfile 经静态
-   核对；请在有 Docker 的环境执行 `docker compose up --build` 做最终
-   镜像构建与浏览器走查（预期 `http://localhost:8000` 打开样车试配页）。
-2. **未做真实浏览器人工点击走查**：页面经 Flask 测试客户端（含表单 POST、
-   跟随重定向、flash）与 gunicorn 实际渲染验证；`app.js` 的动态增删行
-   为渐进增强，未在多浏览器手工验证（无浏览器环境）。
-3. 模型按题目约定把旋钮作用抽象为**后拨轴向 mm 的公共平移**，未换算
-   旋钮螺纹圈数/拉线 mm；如车间需要“拧几圈”，可按实测螺距用
-   `Δx / 螺距` 扩展（数据结构已预留 `x_before/x_after`）。
-4. 目前为单机车间工具：无登录/多用户权限、无工单打印/PDF、无数据库
-   自动备份与多车批量导入；`SECRET_KEY` 在 compose 中有本地默认值，
-   正式部署请通过环境变量覆盖并建议定期备份 `./data/fit.db`。
-5. Git 改动**尚未提交**（按约定仅在用户要求时提交）；当前所有文件在
-   `main` 工作区为未跟踪状态，需要的话可按规范创建提交
-   （提交信息末尾会附 Co-Authored-By 行）。
+1. **未在本机实际执行 `docker compose up --build`**：沙箱无
+   `docker`/`docker-compose`/daemon、无 root。已用与 Dockerfile 完全一致的
+   Python 依赖版本与 gunicorn 命令（含 `--preload -w2`）在宿主机完成等价
+   验证，compose YAML 与 Dockerfile 未改动且经静态核对；请在有 Docker 的
+   环境执行 `docker compose up --build` 做最终镜像构建与浏览器走查
+   （预期 `http://localhost:8000` 打开样车试配页，旧 `./data/fit.db` 会
+   自动迁移）。
+2. **未做真实浏览器人工点击**：页面经 Flask 测试客户端（含表单 POST、
+   跟随重定向、flash、302 引导）与 gunicorn 实际渲染验证；`app.js` 动态
+   增删行为渐进增强，未在多浏览器手工验证。
+3. 并发测试通过数据库线程/多 worker 进程 + 确定性事务钩子制造交叠，
+   覆盖了 SQLite 层的串行化语义；车间真实双人同时点击的端到端 UI 演练
+   建议在 Docker 环境补一次。
+4. 模型仍把旋钮作用抽象为后拨轴向 mm 的公共平移，未换算旋钮螺纹圈数；
+   无登录/多用户权限、无工单 PDF、无数据库自动备份（沿用上版边界）。
+5. Git 改动**尚未提交**（按约定仅在用户要求时提交）；`data/fit.db` 在
+   `.gitignore` 中，当前工作区副本已被自动迁移为新 schema（样车数据完好）。
 
 ## 五、建议的最终验收操作（在有 Docker 的机器上）
 
@@ -135,11 +109,12 @@ cd /workspace
 docker compose up --build        # 浏览器打开 http://localhost:8000
 # 测试在宿主机虚拟环境运行（镜像按 .dockerignore 不含 tests/）：
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
-.venv/bin/python -m pytest -q
-.venv/bin/python scripts/selftest_scenarios.py
+.venv/bin/python -m pytest -q                                   # 期望 29 passed
+.venv/bin/python scripts/selftest_scenarios.py                  # 期望 35 项通过
 ```
 
-页面上可直接复现业务闭环：在④补录里把“AD-200 标准比 / 第 4 挡 /
-20.00mm”提交 → 顶部交车横幅变红“暂停交车”；再按②建议把旋钮调到
-推荐值并点“师傅确认合格配置并装车”→ 跳转记录页可见新记录 #2 为
-“合格 · 可交车”，记录 #1 保留“暂停交车”。
+页面复现业务闭环：④补录把“AD-200 标准比 / 第 4 挡 / 20.00mm”提交 →
+横幅变红“已暂停交车”，记录页可展开**暂停时逐挡快照**；在两个浏览器窗口
+分别打开确认与补测、先后提交，可观察版本冲突提示与“用最新读数复验/
+刷新后再确认”；调旋钮到推荐值后确认生成新 `confirmed` 记录恢复交车，
+旧 `paused` 记录与原装车记录均保留。

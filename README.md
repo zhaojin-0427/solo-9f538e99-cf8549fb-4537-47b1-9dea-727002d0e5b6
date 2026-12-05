@@ -46,11 +46,39 @@ FIT_DB=./data/fit.db .venv/bin/python -m flask --app app.main run --host 0.0.0.0
 
 ```bash
 .venv/bin/pip install pytest        # 仅测试需要
-.venv/bin/python -m pytest -q       # 17 个用例：数学区间 + 端到端流程
-.venv/bin/python scripts/selftest_scenarios.py   # 三情形演练脚本（20 项核对）
+.venv/bin/python -m pytest -q       # 29 个用例：数学区间 + 端到端流程 + 并发交叠/版本冲突/重启恢复
+.venv/bin/python scripts/selftest_scenarios.py   # 六情形演练脚本（35 项核对）
 ```
 
 测试使用 `tmp_path` 下的独立 SQLite，不污染样车库。
+
+## 交车复核的并发与一致性保证（重点）
+
+车间里“一位师傅确认装车、另一位同时给同一辆车补测”是真实场景，
+本应用用 SQLite 事务把它处理成可证明正确的串行流程：
+
+- **单写事务（`BEGIN IMMEDIATE`）**：补测、保存试配参数、在装切换、确认、
+  手动复核的每一个写请求，都在**同一个写事务**内完成“写新值 → 用最新读数
+  复核 → 更新交车状态 → 写暂停逐挡快照与流转事件 → 数据版本号 +1”。
+  同车写操作在数据库层串行：后到的事务在 `busy_timeout` 内等锁，拿到锁后
+  读到的一定是已提交的最新值，因此超差配置不可能被标成“可交车”。
+- **原子生效 / 中断回滚**：复核没做完进程就停机时，整个事务回滚，
+  库里沿用上一份完整结果（不会出现“新值已存、状态没复核”的半成品）。
+  进程启动时还会执行一次幂等的恢复复核（`recover_pending_rechecks`），
+  把外部写入或旧版本遗留的未处理失准补齐。
+- **确认期间的版本保护**：每辆车在 `bike_data_versions` 维护单调版本号，
+  试配页/记录页/报告接口都展示当前版本；确认表单隐式携带打开页面时的版本。
+  若提交时发现确认期间同车有新值先保存（版本落后），本次确认**不写入**，
+  页面给出两个选择：① 用最新读数复验原来的转接器与旋钮设定
+  （`use_latest=1`，复验仍超限则拒绝）；② 刷新页面核对后再确认。
+- **一致快照读**：试配页、记录页、报告接口的全部 SELECT 都在同一个
+  `BEGIN` 快照事务内，一次响应里的试配数据与交车状态来自同一时点；
+  WAL 模式下读不阻塞写、写不阻塞读。
+- **暂停逐挡快照**：已确认配置被新读数证伪而暂停时，
+  `installations.pause_snapshot_json` 与暂停状态在同一事务写入，
+  留存“当时最新读数 + 原确认旋钮设定”下每一挡的基线、来源、误差与是否合格；
+  记录页可同时展开确认快照与暂停快照。
+
 
 ## 数学模型（全部长度单位 mm）
 
@@ -110,13 +138,16 @@ U0 = min_i(q_i + tol) = q_min + tol
    立即被实测替换；系统同时用最新读数复核所有已确认装车记录。
 4. **② 出建议**：页面顶部给出唯一一套建议（换不换件、调节前/后 x、Δx、
    预计最大误差）。
-5. **确认装车**：点击“师傅确认合格配置并装车”。服务端在提交瞬间用数据库
-   中**最新参数与最新实测**逐挡复验；通过才写 `installations` 记录
-   （含调节前后量、是否换件、逐挡快照）并恢复/保持可交车；不通过则拒绝。
-6. **失准暂停 / 重新确认**：任何补测或参数保存后自动复核；已确认记录若
-   超限即置 `paused` 并写 `delivery_events`，交车横幅变红。师傅按建议
-   调旋钮或换件后再次确认，生成新的 `confirmed` 记录，交车恢复；旧记录
-   与 `original_records` 始终保留。
+5. **确认装车**：点击“师傅确认合格配置并装车”。服务端在单一 `BEGIN IMMEDIATE`
+   写事务内拿到车辆行锁后，用数据库中**最新参数与最新实测**逐挡复验；
+   通过才写 `installations` 记录（含调节前后量、是否换件、逐挡快照）并恢复/
+   保持可交车；不通过则回滚拒绝。若提交时数据版本已落后（确认期间同车有
+   新值先保存），本次不写入，提示用新值复验或刷新后再确认。
+6. **失准暂停 / 重新确认**：任何补测或参数保存都在同一事务内自动复核；
+   已确认记录若超限即置 `paused`，同时写入暂停原因、**当时的逐挡快照**
+   （`pause_snapshot_json`）与 `delivery_events`，交车横幅变红。师傅按建议
+   调旋钮或换件后再次确认，生成新的 `confirmed` 记录，交车恢复；旧记录与
+   `original_records` 始终保留。
 
 ## 页面与接口
 
@@ -140,8 +171,13 @@ U0 = min_i(q_i + tol) = q_min + tol
 - `measurements` 零位单挡实测（追加写，按 `(adapter, gear)` 最大 id 取最新）；
 - `original_records` 原装车记录（只追加、页面只读，无删除接口）；
 - `installations` 装车确认记录（`confirmed/paused` 状态、调节前后 x、
-  `switch_adapter`、JSON 逐挡快照）；
-- `delivery_events` 确认/暂停/复核事件流。
+  `switch_adapter`、确认逐挡快照 JSON、暂停时的 `pause_snapshot_json` 逐挡快照）；
+- `delivery_events` 确认/暂停/复核事件流；
+- `bike_data_versions` 每辆车的试配数据版本号（补测/参数保存/在装切换
+  在同一写事务内 +1），用于确认时发现“同车新值已先保存”。
+
+旧库启动时自动迁移：补齐 `installations.pause_snapshot_json` 列与
+`bike_data_versions` 表，既有记录原样保留。
 
 数据库路径由环境变量 `FIT_DB` 控制，默认 `<仓库>/data/fit.db`。
 
@@ -150,14 +186,14 @@ U0 = min_i(q_i + tol) = q_min + tol
 ```
 app/
   fit.py        # 纯计算：区间交集、实测替换、方案推荐、合格校验
-  db.py         # SQLite schema / 连接（WAL、外键、忙等）
+  db.py         # SQLite schema/迁移/连接（WAL、外键、忙等、写事务与快照读上下文）
   seed.py       # 样车数据 + 并发安全播种
-  service.py    # 装载上下文、最新读数复核、确认快照
-  main.py       # Flask 路由、表单校验、应用工厂
+  service.py    # 装载上下文、版本号、最新读数复核、暂停/确认快照、单事务确认、启动恢复
+  main.py       # Flask 路由、表单校验、应用工厂（事务边界在路由层）
   templates/    # base / index（试配页）/ records（记录页）
   static/       # style.css / app.js（动态行）
-tests/          # pytest：数学单测 + 三情形端到端
-scripts/selftest_scenarios.py  # 三情形演练脚本
+tests/          # pytest：数学单测 + 端到端 + 并发交叠/版本冲突/重启恢复（29 例）
+scripts/selftest_scenarios.py  # 六情形演练脚本（35 项核对）
 Dockerfile  docker-compose.yml  requirements.txt  pytest.ini
 ```
 
